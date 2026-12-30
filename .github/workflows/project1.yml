@@ -1,0 +1,72 @@
+name: CloudGuard Project 1
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Publish the Lambda artifact with Terraform
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: cloudguard-project1
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main' && github.repository == 'lakunzy7/cloudguard'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check drift controls
+        run: python3 scripts/test-s3-scope.py
+      - name: Read CloudTrail through OIDC
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708
+        with:
+          role-to-assume: ${{ secrets.PROJECT1_READER_ARN }}
+          role-session-name: drift-${{ github.run_id }}
+          aws-region: us-east-1
+          mask-aws-account-id: true
+      - name: Compare observed scope
+        run: bash scripts/check-project1-drift.sh
+  release:
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main' && github.repository == 'lakunzy7/cloudguard'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with:
+          terraform_version: '1.12.2'
+          terraform_wrapper: false
+      - name: Assume release role through OIDC
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708
+        with:
+          role-to-assume: ${{ secrets.PROJECT1_RELEASE_ARN }}
+          role-session-name: release-${{ github.run_id }}
+          aws-region: us-east-1
+          mask-aws-account-id: true
+      - name: Publish and verify the artifact
+        working-directory: project1
+        run: |
+          set -euo pipefail
+          test -n "$AWS_SESSION_TOKEN"
+          arn=$(aws sts get-caller-identity --query Arn --output text)
+          [[ "$arn" == arn:aws:sts::*:assumed-role/cloudguard-project1-release/release-* ]]
+          echo 'Temporary release role confirmed'
+          bucket=cloudguard-lambda-artifacts-$(aws sts get-caller-identity --query Account --output text)
+          terraform init -input=false -backend-config="bucket=$bucket"
+          terraform plan -input=false -out=release.plan
+          terraform apply -input=false release.plan
+          aws s3 cp "s3://$bucket/project1/releases/process-upload.zip" "$RUNNER_TEMP/release.zip" --quiet
+          cmp upload.zip "$RUNNER_TEMP/release.zip"
+          echo 'Downloaded Lambda artifact matches the Terraform build byte for byte'
